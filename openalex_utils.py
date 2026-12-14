@@ -9,8 +9,10 @@ Speed-ups compared with the old per-page code:
   and repeat searches don't hit the API again.
 * The World Bank ranking table is built once and cached instead of on every search.
 
-OpenAlex has required an API key since February 2026. Without one the daily budget is tiny,
-so add a free key (openalex.org/settings/api) to .streamlit/secrets.toml as
+OpenAlex has required an API key since February 2026. Without one the tool still works:
+batch (list) calls use up a small daily budget, and once OpenAlex says it is spent the tool
+switches to single lookups, which are free but slower (about 10 a second). A free key
+(openalex.org/settings/api) keeps the fast batch calls going: add it to the app's secrets as
 OPENALEX_API_KEY = "..." or set it as an environment variable of the same name.
 """
 import os
@@ -46,8 +48,21 @@ def _params(**extra):
     return params
 
 
+# Set when OpenAlex says today's budget is spent: until then, skip batch (list) calls,
+# which cost budget, and use single lookups, which don't.
+_budget_spent_until = 0.0
+BUDGET_SPENT = object()
+FAILED = object()
+
+
+def budget_spent():
+    return time.time() < _budget_spent_until
+
+
 def _get_json(session, url, params, retries=4):
-    """GET with retries on rate limits, server errors and timeouts. Returns JSON or None."""
+    """GET with retries on per-second limits, server errors and timeouts.
+    Returns the JSON, None if OpenAlex doesn't have it, FAILED, or BUDGET_SPENT."""
+    global _budget_spent_until
     for attempt in range(retries):
         try:
             r = session.get(url, params=params, timeout=20)
@@ -58,12 +73,17 @@ def _get_json(session, url, params, retries=4):
             return r.json()
         if r.status_code == 404:
             return None
+        if r.status_code == 429 and "daily_budget" in r.text:
+            # No point retrying: the budget resets at midnight UTC
+            reset = r.headers.get("X-RateLimit-Reset", "")
+            _budget_spent_until = time.time() + (float(reset) if reset.replace(".", "", 1).isdigit() else 3600)
+            return BUDGET_SPENT
         if r.status_code in (429, 500, 502, 503, 504):
-            wait = r.headers.get("Retry-After")
-            time.sleep(float(wait) if wait and wait.replace(".", "", 1).isdigit() else 1.5 * (attempt + 1))
+            wait = r.headers.get("Retry-After", "")
+            time.sleep(float(wait) if wait.replace(".", "", 1).isdigit() else 1.5 * (attempt + 1))
             continue
-        return None
-    return None
+        return FAILED
+    return FAILED
 
 
 def _session():
@@ -101,112 +121,114 @@ def _short_id(openalex_id):
     return str(openalex_id).rstrip("/").rsplit("/", 1)[-1]
 
 
-@st.cache_data(ttl=CACHE_TTL, show_spinner=False, max_entries=200)
+def _batched(list_url, single_url, filter_name, ids, fields, key_of):
+    """Look ids up 50 per list call, in parallel. Ids whose batch fails, or all of them once
+    today's budget is spent, are looked up one by one instead (single lookups are free).
+    Returns ({id: record}, complete); complete is False if any lookup failed."""
+    found, retry, complete = {}, [], True
+    with _session() as session:
+        def run_batch(batch):
+            if budget_spent():
+                return None, batch
+            data = _get_json(session, list_url,
+                             _params(filter=f"{filter_name}:" + "|".join(batch), select=fields,
+                                     **{"per-page": BATCH_SIZE}))
+            if not isinstance(data, dict):
+                return None, batch
+            return data.get("results", []), batch
+
+        def run_single(i):
+            return i, _get_json(session, single_url(i), _params(select=fields))
+
+        with ThreadPoolExecutor(MAX_WORKERS) as pool:
+            for results, batch in pool.map(run_batch, _chunks(ids, BATCH_SIZE)):
+                if results is None:
+                    retry.extend(batch)
+                    continue
+                for rec in results:
+                    found[key_of(rec)] = rec
+            for i, rec in pool.map(run_single, retry):
+                if isinstance(rec, dict):
+                    found[i] = rec
+                elif rec is not None:          # failed, not merely missing from OpenAlex
+                    complete = False
+    return found, complete
+
+
+def _cached(fn):
+    """Cache fn for a day, but drop the entry again if some lookups failed,
+    so the next search retries them instead of reusing a partial result."""
+    cached = st.cache_data(ttl=CACHE_TTL, show_spinner=False, max_entries=200)(fn)
+
+    def wrapper(ids):
+        found, complete = cached(ids)
+        if not complete:
+            cached.clear(ids)
+        return found
+    wrapper.__doc__ = fn.__doc__
+    return wrapper
+
+
+@_cached
 def fetch_works_by_doi(dois):
     """dois: tuple of cleaned DOIs. Returns {doi: work} for those OpenAlex knows."""
     dois = [d for d in dict.fromkeys(dois) if d]
     # A comma or pipe inside a DOI would break the OR filter, so those go one by one
     batchable = [d for d in dois if "," not in d and "|" not in d]
-    singles = [d for d in dois if d not in set(batchable)]
-    found = {}
+    odd = [d for d in dois if "," in d or "|" in d]
+    found, complete = _batched(f"{API}/works", lambda d: f"{API}/works/doi:{d}", "doi",
+                               batchable, WORK_FIELDS, _doi_of)
+    if odd:
+        with _session() as session:
+            for d in odd:
+                w = _get_json(session, f"{API}/works/doi:{d}", _params(select=WORK_FIELDS))
+                if isinstance(w, dict):
+                    found[d] = w
+                elif w is not None:
+                    complete = False
+    return found, complete
 
+
+@_cached
+def _fetch_single_work(doi):
     with _session() as session:
-        def run_batch(batch):
-            data = _get_json(session, f"{API}/works",
-                             _params(filter="doi:" + "|".join(batch), select=WORK_FIELDS,
-                                     **{"per-page": BATCH_SIZE}))
-            if data is None:
-                return None, batch                      # batch failed: retry these one by one
-            return data.get("results", []), batch
-
-        def run_single(doi):
-            return doi, _get_json(session, f"{API}/works/doi:{doi}", _params(select=WORK_FIELDS))
-
-        with ThreadPoolExecutor(MAX_WORKERS) as pool:
-            for results, batch in pool.map(run_batch, _chunks(batchable, BATCH_SIZE)):
-                if results is None:
-                    singles.extend(batch)
-                    continue
-                for w in results:
-                    found[_doi_of(w)] = w
-            # Lookups by single DOI cost nothing against the OpenAlex budget, so they're
-            # also the fallback when a batch call fails
-            for doi, w in pool.map(run_single, singles):
-                if w:
-                    found[doi] = w
-    return found
+        w = _get_json(session, f"{API}/works/doi:{doi}", _params(select=WORK_FIELDS))
+    return (w if isinstance(w, dict) else None), w is None or isinstance(w, dict)
 
 
-@st.cache_data(ttl=CACHE_TTL, show_spinner=False, max_entries=200)
 def fetch_work_by_doi(doi):
-    with _session() as session:
-        return _get_json(session, f"{API}/works/doi:{doi}", _params(select=WORK_FIELDS))
+    """One work by DOI, with a single lookup (free against the OpenAlex budget)."""
+    return _fetch_single_work(doi)
 
 
-@st.cache_data(ttl=CACHE_TTL, show_spinner=False, max_entries=200)
+@_cached
 def fetch_works_by_id(ids):
     """ids: tuple of OpenAlex work ids (any form). Returns {'W123': work}."""
     short = list(dict.fromkeys(_short_id(i) for i in ids if i))
-    found = {}
-    with _session() as session:
-        def run_batch(batch):
-            data = _get_json(session, f"{API}/works",
-                             _params(filter="openalex:" + "|".join(batch), select=WORK_FIELDS,
-                                     **{"per-page": BATCH_SIZE}))
-            return (data or {}).get("results") if data is not None else None, batch
-
-        def run_single(wid):
-            return wid, _get_json(session, f"{API}/works/{wid}", _params(select=WORK_FIELDS))
-
-        retry = []
-        with ThreadPoolExecutor(MAX_WORKERS) as pool:
-            for results, batch in pool.map(run_batch, _chunks(short, BATCH_SIZE)):
-                if results is None:
-                    retry.extend(batch)
-                    continue
-                for w in results:
-                    found[_short_id(w["id"])] = w
-            for wid, w in pool.map(run_single, retry):
-                if w:
-                    found[wid] = w
-    return found
+    return _batched(f"{API}/works", lambda w: f"{API}/works/{w}", "openalex",
+                    short, WORK_FIELDS, lambda w: _short_id(w["id"]))
 
 
-@st.cache_data(ttl=CACHE_TTL, show_spinner=False, max_entries=200)
+def _country_of(author):
+    affs = (author or {}).get("affiliations") or []
+    if affs:
+        return (affs[0].get("institution") or {}).get("country_code")
+    return None
+
+
+@_cached
+def _fetch_authors(ids):
+    return _batched(f"{API}/authors", lambda a: f"{API}/authors/{a}", "openalex",
+                    list(ids), AUTHOR_FIELDS, lambda a: _short_id(a["id"]))
+
+
 def fetch_author_countries(author_ids):
     """author_ids: tuple of OpenAlex author ids (any form).
     Returns {'A123': country code or None}, taken from the author's first listed affiliation
     (the same rule the tool has always used)."""
-    short = list(dict.fromkeys(_short_id(a) for a in author_ids if a))
-    out = {}
-
-    def country_of(author):
-        affs = (author or {}).get("affiliations") or []
-        if affs:
-            return (affs[0].get("institution") or {}).get("country_code")
-        return None
-
-    with _session() as session:
-        def run_batch(batch):
-            data = _get_json(session, f"{API}/authors",
-                             _params(filter="openalex:" + "|".join(batch), select=AUTHOR_FIELDS,
-                                     **{"per-page": BATCH_SIZE}))
-            return (data or {}).get("results") if data is not None else None, batch
-
-        def run_single(aid):
-            return aid, _get_json(session, f"{API}/authors/{aid}", _params(select=AUTHOR_FIELDS))
-
-        retry = []
-        with ThreadPoolExecutor(MAX_WORKERS) as pool:
-            for results, batch in pool.map(run_batch, _chunks(short, BATCH_SIZE)):
-                if results is None:
-                    retry.extend(batch)
-                    continue
-                for a in results:
-                    out[_short_id(a["id"])] = country_of(a)
-            for aid, a in pool.map(run_single, retry):
-                out[aid] = country_of(a)
-    return out
+    short = tuple(dict.fromkeys(_short_id(a) for a in author_ids if a))
+    authors = _fetch_authors(short)
+    return {a: _country_of(authors.get(a)) for a in short}
 
 
 def authorship_rows(work, key):

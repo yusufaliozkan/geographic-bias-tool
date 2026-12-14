@@ -12,7 +12,7 @@ import plotly.express as px
 import time
 from sidebar_content import sidebar_content
 from openalex_utils import (clean_doi, fetch_work_by_doi, fetch_works_by_id, authorship_rows,
-                            fill_missing_countries, load_country_ranks)
+                            fill_missing_countries, load_country_ranks, budget_spent)
 from country_map import country_map_section
 
 st.set_page_config(layout = "wide", 
@@ -246,6 +246,8 @@ else:
                     df_authorships = pd.merge(df_exploded, df_authorships, on='referenced_works', how='inner')
 
                     df_result = load_country_ranks()
+                    if budget_spent():
+                        st.caption(":material/schedule: OpenAlex's free daily allowance for this app is used up, so items were looked up one at a time and this search was slower than usual.")
                     df_authorships = pd.merge(df_authorships, df_result, on='Country Code 2', how='left')
 
                     df_authorships['author_weighting'] = 1 / df_authorships['author_count']
