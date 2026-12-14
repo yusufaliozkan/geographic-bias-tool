@@ -1,8 +1,8 @@
 """Shareable links to search results.
 
 Short links (needs a database):  ?id=7a1a4224b5
-    When the app has a NEON_DATABASE_URL secret, "Create share link" saves the search's
-    DOIs in a small Postgres table under its ID, and opening ?id=... looks them up.
+    When the app has a NEON_DATABASE_URL secret, every search's DOIs are saved in a small
+    Postgres table under its ID as soon as results appear, and opening ?id=... looks them up.
 Long links (no database needed): ?q=<compressed DOIs>&id=...
     Used when no database is set up or it can't be reached. The DOIs travel in the link
     itself. Links of this kind that were already shared keep working either way.
@@ -225,25 +225,14 @@ def share_box(dois, exclude, page_path):
                + (" · author profile pages excluded" if exclude else ""))
 
     if database_available():
-        if sid in _saved_ids():
-            st.query_params.from_dict({"id": sid})
-            st.code(f"{base}?id={sid}", language=None)
+        # Saved as soon as results appear; reruns of the same search reuse the saved ID
+        saved = sid if sid in _saved_ids() else save_search(dois, exclude)
+        if saved:
+            _saved_ids().add(saved)
+            st.query_params.from_dict({"id": saved})
+            st.code(f"{base}?id={saved}", language=None)
             return
-        # The address bar shouldn't keep pointing at a previous search
-        if st.query_params.get("id") != sid:
-            st.query_params.clear()
-        if st.button("Create share link", icon=":material/link:", key=f"share_{sid}",
-                     help="Saves this list of DOIs so the search can be opened from a short link."):
-            with st.spinner("Creating link..."):
-                saved = save_search(dois, exclude)
-            if saved:
-                _saved_ids().add(saved)
-                st.query_params.from_dict({"id": saved})
-                st.code(f"{base}?id={saved}", language=None)
-                return
-            st.caption("Short links aren't available right now, so here's a full link instead.")
-        else:
-            return
+        st.caption("Short links aren't available right now, so here's a full link instead.")
 
     # No database (or it failed): the long link carries the DOIs itself
     params = long_link_params(dois, exclude)
