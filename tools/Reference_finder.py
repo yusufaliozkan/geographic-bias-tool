@@ -15,6 +15,7 @@ from openalex_utils import (clean_doi, fetch_work_by_doi, fetch_works_by_id, aut
                             fill_missing_countries, load_country_ranks, budget_spent)
 from country_map import country_map_section
 from share_link import load_shared_search, share_box
+from search_reset import reset_button, uploader_key
 
 st.set_page_config(layout = "wide", 
                     page_title='Geographic Bias Tool',
@@ -178,7 +179,10 @@ else:
 
         col1, col2 = st.columns(2)
         with col1:
-            submit = st.button('Calculate Citation Source Index', icon=":material/search:")
+            with st.container(horizontal=True):
+                submit = st.button('Calculate Citation Source Index', icon=":material/search:")
+                reset_button(['ref_doi_input', 'exclude_profiles', 'reference_country_map',
+                              'reference_country_map_colour'])
         with col2:
             exclude_author_profile_page = st.checkbox(
                 'Do not show affiliations from the author profile page',

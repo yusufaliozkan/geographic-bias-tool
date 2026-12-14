@@ -15,6 +15,7 @@ from openalex_utils import (clean_doi, fetch_works_by_doi, authorship_rows,
                             fill_missing_countries, load_country_ranks, budget_spent)
 from country_map import country_map_section
 from share_link import load_shared_search, share_box
+from search_reset import reset_button, uploader_key
 
 st.set_page_config(layout = "wide", 
                     page_title='Geographic Bias Tool',
@@ -183,7 +184,7 @@ if radio == 'Insert DOIs':
 else:
     st.write('Please upload and submit a .csv file of [DOIs](https://www.doi.org/) (commencing “10.") in separate rows. **Maximum 500 DOIs permitted**!')
     st.warning('The title of the column containing DOIs should be one of the followings: doi, DOI, dois, DOIs, Hyperlinked DOI. Otherwise the tool will not identify DOIs.')
-    dois = st.file_uploader("Choose a CSV file", type="csv")
+    dois = st.file_uploader("Choose a CSV file", type="csv", key=uploader_key('doi_file'))
 
     if dois is not None:
         # Read the uploaded CSV file into a DataFrame
@@ -233,7 +234,10 @@ else:
 
         col1, col2 = st.columns(2)
         with col1:
-            submit = st.button('Calculate Citation Source Index', icon=":material/search:")
+            with st.container(horizontal=True):
+                submit = st.button('Calculate Citation Source Index', icon=":material/search:")
+                reset_button(['doi_input', 'exclude_profiles', 'affiliation_country_map',
+                              'affiliation_country_map_colour'])
         with col2:
             exclude_author_profile_page = st.checkbox(
                 'Do not show affiliations from the author profile page',
