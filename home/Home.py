@@ -36,7 +36,7 @@ st.markdown(
     """,
     unsafe_allow_html=True
 )
-st.title('Geographic Bias Tool (test)', anchor=False)
+st.title('Geographic Bias Tool', anchor=False)
 
 st.write('<style>div.row-widget.stRadio > div{flex-direction:row;}</style>', unsafe_allow_html=True)
 
