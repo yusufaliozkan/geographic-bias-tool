@@ -11,8 +11,9 @@ import numpy as np
 import plotly.express as px
 import time
 from sidebar_content import sidebar_content
-from countryinfo import CountryInfo
-import pydeck as pdk
+from openalex_utils import (clean_doi, fetch_work_by_doi, fetch_works_by_id, authorship_rows,
+                            fill_missing_countries, load_country_ranks)
+from country_map import country_map_section
 
 st.set_page_config(layout = "wide", 
                     page_title='Geographic Bias Tool',
@@ -44,7 +45,7 @@ col1, col2 = st.columns([3,2])
 with col1:
     col1, col2 = st.columns(2)
     with col1:
-        with st.popover('About this tool', use_container_width=False, icon=":material/info:"):
+        with st.popover('About this tool', icon=":material/info:"):
         
             st.write('''
             Geographic Bias Tool aims to present data on the diversity of countries and country income level of authors.
@@ -161,8 +162,8 @@ if df_dois is not None and len(df_dois) > 1:
 
 else:
     if dois:
-        df_dois['doi'] = df_dois['doi'].str.replace('https://doi.org/', '')
-        df_dois = df_dois.drop_duplicates().reset_index(drop=True)
+        df_dois['doi'] = df_dois['doi'].apply(clean_doi)
+        df_dois = df_dois[df_dois['doi'] != ''].drop_duplicates().reset_index(drop=True)
         no_dois = len(df_dois)
         if len(df_dois) > 100:
             st.toast('You entered over 100 DOIs. It may take some time to retrieve results. Please wait.')
@@ -189,23 +190,13 @@ else:
                 st.session_state['status_expanded'] = True
             with st.status("Finding references and calculating CSI...", expanded=st.session_state.get('status_expanded', True)) as status:
                 ## OPENALEX DATA RETRIEVAL
-
                 def fetch_title_and_referenced_works(doi):
-                    url = f"https://api.openalex.org/works/doi:{doi}"
-                    response = requests.get(url)
-                    if response.status_code == 200:
-                        data = response.json()
-                        openalex_id = data.get('id', '')
-                        title_of_original_work = data.get('title', '')
-                        referenced_works = data.get('referenced_works', [])
-                        # Modify URLs to include 'api.'
-                        modified_referenced_works = [rw.replace("https://openalex.org", "https://api.openalex.org") for rw in referenced_works]
-                        referenced_works_count = data.get('referenced_works_count', 0)
-                        return openalex_id, title_of_original_work, modified_referenced_works, referenced_works_count
-                    else:
-                        return None, None, [], 0
+                    data = fetch_work_by_doi(doi)
+                    if data:
+                        referenced_works = [rw.replace("https://openalex.org", "https://api.openalex.org") for rw in data.get('referenced_works') or []]
+                        return data.get('id', ''), data.get('title', ''), referenced_works, data.get('referenced_works_count', 0)
+                    return None, None, [], 0
 
-                # Add new columns to the DataFrame for id, title, referenced works, and referenced works count
                 df_dois[['openalex_id', 'title_of_original_work', 'referenced_works', 'referenced_works_count']] = df_dois['doi'].apply(fetch_title_and_referenced_works).apply(pd.Series)
 
                 df_exploded = df_dois.explode('referenced_works')
@@ -231,133 +222,30 @@ else:
                     with container_info:
                         st.info(f'The title of work is **[{title_of_work}]({hyperlinked_doi})**')
 
-                    def fetch_authorship_info_and_count(referenced_works):
-                        url = referenced_work
-                        response = requests.get(url)
-                        if response.status_code == 200:
-                            data = response.json()
-                            title = data.get('title', '')
-                            authorship_info = data.get('authorships', [])
-                            author_count = len(authorship_info)
-                            # Extract DOI from the 'ids' field if present
-                            doi = data.get('ids', {}).get('doi', '').replace('https://doi.org/', '')
-                            return title, authorship_info, author_count, doi
-                        else:
-                            return '', [], 0, ''
-
-                    if not exclude_author_profile_page:
-                        # Function to fetch author details using author ID
-                        def fetch_author_details(author_id):
-                            response = requests.get(author_id)
-                            if response.status_code == 200:
-                                data = response.json()
-                                return data
-                            else:
-                                return None
-
-                    # Fetch authorship information for each referenced work and store it in a new DataFrame
+                    # All references in batches of 50, in parallel and cached (see openalex_utils.py)
+                    status.update(label=f"Fetching {len(df_exploded)} references from OpenAlex...")
+                    ref_works = fetch_works_by_id(tuple(df_exploded['referenced_works'].dropna()))
                     authorship_data = []
-
-                    for referenced_work in df_exploded['referenced_works']:
-                        title, authorship_info, author_count, doi = fetch_authorship_info_and_count(referenced_work)
-                        for author in authorship_info:
-                            country_codes = author.get('countries', [])
-                            source = 'article page'
-                            if not country_codes:
-                                country_codes = ['']
-                                source = 'author profile page'
-                            for country_code in country_codes:
-                                author_record = {
-                                    'referenced_works': referenced_work,
-                                    'title': title,
-                                    'author_position': author.get('author_position', ''),
-                                    'author_name': author.get('author', {}).get('display_name', ''),
-                                    'author_id': author.get('author', {}).get('id', ''),
-                                    'Country Code 2': country_code,
-                                    'source': source,
-                                    'author_count': author_count,
-                                    'referenced_work_doi': doi  # Add the DOI information here
-                                }
-                                authorship_data.append(author_record)
-
+                    for referenced_work in df_exploded['referenced_works'].dropna():
+                        work = ref_works.get(referenced_work.rstrip('/').rsplit('/', 1)[-1])
+                        if work:
+                            authorship_data.extend(authorship_rows(work, {
+                                'referenced_works': referenced_work,
+                                'referenced_work_doi': clean_doi(work.get('doi') or ''),
+                            }))
+                    if not authorship_data:
+                        st.error('No author information found for the references of this work in OpenAlex.')
+                        status.update(label="Calculation complete without any results!", state="complete", expanded=True)
+                        st.stop()
                     df_authorships = pd.DataFrame(authorship_data)
-
-                    # Clean and process the data
-                    df_authorships['Country Code 2'] = df_authorships['Country Code 2'].str.strip()
-                    df_authorships['Country Code 2'].replace('', pd.NA, inplace=True)
-
-                    # Remove duplicate rows
-                    df_authorships = df_authorships.drop_duplicates()
-
-                    # Add 'api.' between 'https://' and 'openalex' in the 'author_id' column
-                    df_authorships['author_id'] = df_authorships['author_id'].apply(lambda x: x.replace('https://', 'https://api.') if x else x)
-
                     if not exclude_author_profile_page:
-                        # Function to update country_code if missing and mark the source
-                        def update_country_code(row):
-                            if pd.isna(row['Country Code 2']) and row['author_id']:
-                                author_details = fetch_author_details(row['author_id'])
-                                if author_details:
-                                    affiliations = author_details.get('affiliations', [])
-                                    if affiliations:
-                                        country_code = affiliations[0].get('institution', {}).get('country_code', '')
-                                        if country_code:
-                                            row['Country Code 2'] = country_code
-                                            row['source'] = 'author profile page'
-                            return row
+                        status.update(label="Checking author profiles for missing countries...")
+                    df_authorships = fill_missing_countries(df_authorships, exclude_author_profile_page)
 
-                        # Update country codes for rows where country_code is missing
-                        df_authorships = df_authorships.apply(update_country_code, axis=1)
-                    df_authorships['Country Code 2'] = df_authorships['Country Code 2'].fillna('No country info')
-                    df_authorships['Country Code 2'] = df_authorships['Country Code 2'].replace('TW', 'CN')
-                    df_authorships['Country Code 2'] = df_authorships['Country Code 2'].replace('RE', 'FR')
+                    # Only references OpenAlex returned authors for are analysed
+                    df_authorships = pd.merge(df_exploded, df_authorships, on='referenced_works', how='inner')
 
-                    df_authorships = pd.merge(df_exploded, df_authorships, on='referenced_works', how='left')
-
-                    df_countries = pd.read_csv('world_bank_api_results.csv')
-
-                    ## GNI CALCULATIONS
-                    df = pd.read_csv(
-                        'API_NY.GNP.PCAP.CD_DS2_en_csv_v2_1519779.csv',
-                        skiprows=4,  # Example: skipping the first 4 rows if they are not needed
-                        delimiter=',',  # Adjust delimiter if it's not a comma
-                    )
-                    df = df.drop(columns=['Indicator Name', 'Indicator Code'])
-
-                    # Melt the DataFrame to make it long-form
-                    df_melted = df.melt(id_vars=['Country Name', 'Country Code'], var_name='Year', value_name='GNI')
-                    df_melted = df_melted.rename(columns={'Country Code':'Country Code 3'})
-                    # Drop rows with missing GNI values
-                    df_melted = df_melted.dropna(subset=['GNI'])
-
-                    # Convert 'Year' to integer
-                    df_melted['Year'] = df_melted['Year'].astype(int)
-
-                    # Sort by 'Country Name' and 'Year' to get the latest GNI for each country
-                    df_sorted = df_melted.sort_values(by=['Country Name', 'Year'], ascending=[True, False])
-
-                    # Drop duplicates to keep the most recent GNI for each country
-                    df_most_recent = df_sorted.drop_duplicates(subset=['Country Name'])
-
-                    # Select the desired columns
-                    df_result = df_most_recent[['Country Name', 'Country Code 3', 'Year', 'GNI']].reset_index(drop=True)
-                    df_result = pd.merge(df_result, df_countries, on='Country Code 3', how='left')
-                    df_result = df_result[df_result['incomeLevel']!='Aggregates'].reset_index(drop=True)
-                    df_result = df_result.sort_values(by='GNI', ascending=True).reset_index(drop=True)
-                    df_result.index = df_result.index + 1
-                    df_result = df_result.rename_axis('Rank').reset_index()
-                    new_row = pd.DataFrame([{
-                        'Rank': np.nan,
-                        'Country Name': 'No country info',
-                        'Country Code 3': 'No country info',
-                        'Year': 2023,
-                        'GNI': np.nan,  # Use NaN for missing numerical data
-                        'Country Code 2': 'No country info',
-                        'name': 'No country info',
-                        'incomeLevel': 'No country info'
-                    }])
-
-                    df_result = pd.concat([df_result, new_row], ignore_index=True)
+                    df_result = load_country_ranks()
                     df_authorships = pd.merge(df_authorships, df_result, on='Country Code 2', how='left')
 
                     df_authorships['author_weighting'] = 1 / df_authorships['author_count']
@@ -366,7 +254,9 @@ else:
 
                     # df_authorships['all_authors'] = df_authorships.groupby('referenced_works')['author_name'].transform(lambda x: ' | '.join(x))
 
-                    countries_combined = df_authorships.groupby('referenced_works').apply(lambda x: ' | '.join(x['Country Name'] + " (" + x['Rank'].astype(str) + ")")).reset_index()
+                    df_authorships['Country Name'] = df_authorships['Country Name'].fillna('No country info')
+                    df_authorships['Rank Label'] = df_authorships['Rank'].apply(lambda v: str(int(v)) if pd.notna(v) else 'N/A')
+                    countries_combined = df_authorships.groupby('referenced_works').apply(lambda x: ' | '.join(x['Country Name'].astype(str) + " (" + x['Rank Label'] + ")")).reset_index()
                     countries_combined.columns = ['referenced_works', 'Countries']
                     df_authorships = pd.merge(df_authorships, countries_combined, on='referenced_works', how='left')
 
@@ -396,9 +286,9 @@ else:
                     no_country = df_authorships['Country Code 3'].nunique()
                     
                     st.info(f'**{no_work}** reference(s) found for **{title_of_work}**.')
-                    @st.experimental_fragment
+                    @st.fragment
                     def important_note(): 
-                        @st.experimental_dialog("Important note")
+                        @st.dialog("Important note")
                         def guide(item):
                             st.write('''
                                 This tool uses the [OpenAlex](https://openalex.org/) database to find out references and author country affiliation of sources in the references.
@@ -448,16 +338,16 @@ else:
                     with col2:
                         if not np.isnan(citation_source_index):
                             fig3 = px.box(df_final, y= 'Citation Source Index', title='Box Plot of Citation Source Index')
-                            col2.plotly_chart(fig3, use_container_width = True)  
+                            col2.plotly_chart(fig3, width="stretch")  
 
-                    @st.experimental_fragment
+                    @st.fragment
                     def gbi_tool():
                         col1, col2 = st.columns([3,2])
                         with col1:
                             country_counts = df_authorships['Country Name'].value_counts().reset_index()
                             country_counts.columns = ['Country Name', 'Count']
                             fig = px.bar(country_counts, x='Country Name', y='Count', title='Country Counts')
-                            col1.plotly_chart(fig, use_container_width = True)
+                            col1.plotly_chart(fig, width="stretch")
                             country_counts = pd.merge(country_counts, df_result, on='Country Name')
                             country_counts = country_counts.drop(columns=['Unnamed: 0', 'Country Code 3', 'Country Code 2', 'name', 'Year','GNI'])
                             columns = ['Country Name', 'Rank', 'incomeLevel', 'Count']
@@ -467,74 +357,21 @@ else:
                             income_level_counts = df_authorships['incomeLevel'].value_counts().reset_index()
                             income_level_counts.columns = ['Income Level', 'Count']
                             fig2 = px.pie(income_level_counts, names='Income Level', values='Count', title='Income Level Counts')
-                            col2.plotly_chart(fig2, use_container_width = True)
+                            col2.plotly_chart(fig2, width="stretch")
 
-                        st.subheader('Author country affiliations', anchor=False)
-                        col1, col2 = st.columns([5,2])
-                        with col1:
-                            # Function to get coordinates
-                            def get_coordinates(country_name):
-                                try:
-                                    country = CountryInfo(country_name)
-                                    return country.info().get('latlng', (None, None))
-                                except KeyError:
-                                    return None, None
-
-                            # Apply the function to each country to get latitude and longitude
-                            country_counts[['Latitude', 'Longitude']] = country_counts['Country Name'].apply(lambda x: pd.Series(get_coordinates(x)))
-
-                            # Set a scaling factor and minimum radius to make circles larger
-                            scaling_factor = 5000  # Adjust this to control the overall size of the circles
-                            minimum_radius = 100000  # Minimum radius for visibility of all points
-
-                            # Calculate the circle size based on `Count`
-                            country_counts['size'] = country_counts['Count'] * scaling_factor + minimum_radius
-
-                            # Filter out rows where coordinates were not found
-                            country_counts = country_counts.dropna(subset=['Latitude', 'Longitude'])
-
-                            # ScatterplotLayer to show countries and their mentions count
-                            scatterplot_layer = pdk.Layer(
-                                "ScatterplotLayer",
-                                data=country_counts,
-                                get_position=["Longitude", "Latitude"],
-                                get_radius="size",
-                                get_fill_color="[255, 140, 0, 160]",  # Adjusted color with opacity
-                                pickable=True,
-                                auto_highlight=True,
-                                id="country-mentions-layer",
-                            )
-
-                            # Define the view state of the map
-                            view_state = pdk.ViewState(
-                                latitude=20, longitude=0, zoom=1, pitch=30
-                            )
-
-                            # Create the Deck with the layer, view state, and map style
-                            chart = pdk.Deck(
-                                layers=[scatterplot_layer],
-                                initial_view_state=view_state,
-                                tooltip={"text": "{Country Name}\n# Authors: {Count}"},
-                                map_style="mapbox://styles/mapbox/light-v9"  # Use a light map style
-                            )
-                            st.pydeck_chart(chart, use_container_width=False)
-                        with col2:
-                            country_counts = df_authorships['Country Name'].value_counts().reset_index()
-                            country_counts.columns = ['Country Name', 'Count']
-                            country_counts = pd.merge(country_counts, df_result, on='Country Name')
-                            country_counts = country_counts.drop(columns=['Unnamed: 0', 'Country Code 3', 'Country Code 2', 'name', 'Year','GNI'])
-                            columns = ['Country Name', 'incomeLevel', 'Count']
-                            country_counts = country_counts[columns]
-                            new_column_names = {
-                                'incomeLevel': 'Income Level',
-                                'Count': 'Author Count',
-                            }
-                            country_counts = country_counts.rename(columns=new_column_names)
-                            country_counts = country_counts.sort_values(by='Author Count', ascending=False).reset_index(drop=True)
-                            st.dataframe(country_counts, hide_index=True, use_container_width=True, height=500)
+                        picked_items = country_map_section(
+                            df_authorships, df_result, df_final,
+                            link_key='referenced_works', final_key='OpenAlex_ID', key='reference_country_map',
+                            item_word='references')
+                        if picked_items is not None:
+                            picked_items = picked_items.assign(**{'Hyperlinked DOI': 'https://doi.org/' + picked_items['Reference DOI'].fillna('')})
+                            st.dataframe(
+                                picked_items[['Reference Title', 'Countries with Ranks', 'All Authors', 'Citation Source Index', 'Hyperlinked DOI']],
+                                column_config={"Hyperlinked DOI": st.column_config.LinkColumn("DOI", display_text="Open article ↗")},
+                                hide_index=True, width="stretch")
                     gbi_tool()
 
-                    @st.experimental_fragment
+                    @st.fragment
                     def display_table():
                         display = st.checkbox('Display publications')
                         if display:
@@ -555,4 +392,4 @@ else:
         st.warning("Enter a DOI to calculate the Citation Source Index.")
 st.divider()
 
-display_custom_license()
+display_custom_license()
