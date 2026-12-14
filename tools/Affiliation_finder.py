@@ -14,6 +14,7 @@ from sidebar_content import sidebar_content
 from openalex_utils import (clean_doi, fetch_works_by_doi, authorship_rows,
                             fill_missing_countries, load_country_ranks, budget_spent)
 from country_map import country_map_section
+from share_link import load_shared_search, share_box
 
 st.set_page_config(layout = "wide", 
                     page_title='Geographic Bias Tool',
@@ -156,11 +157,15 @@ st.markdown("""
 
 df_dois = None
 
-radio = st.radio('Select an option', ['Insert DOIs', 'Upload a file with DOIs'])
+# Opened from a shared link: fill in its DOIs and run the search
+load_shared_search('doi_input', 'exclude_profiles', extra_state={'input_mode': 'Insert DOIs'})
+
+radio = st.radio('Select an option', ['Insert DOIs', 'Upload a file with DOIs'], key='input_mode')
 if radio == 'Insert DOIs':
     st.write('Please insert [DOIs](https://www.doi.org/) (commencing "10.") in separarate rows. Maximum **500 DOIs permitted**!')
     dois = st.text_area(
         'Type or paste in one DOI per line in this box, then press Ctrl+Enter.', 
+        key='doi_input',
         help='DOIs will be without a hyperlink such as 10.1136/bmjgh-2023-013696',
         placeholder=''' e.g.
         10.1136/bmjgh-2023-013696
@@ -232,6 +237,7 @@ else:
         with col2:
             exclude_author_profile_page = st.checkbox(
                 'Do not show affiliations from the author profile page',
+                key='exclude_profiles',
                 help='''
                 Author affiliation may not always be present on the article page. 
                 In that case, the tool will go to the author profile and try to identify author affiliation from there.
@@ -323,6 +329,7 @@ else:
                     no_country = df_authorships['Country Code 3'].nunique()
 
                     st.info(f'Results found for {no_doi_found} DOIs out of {no_dois}')
+                    share_box(list(df_dois['doi']), exclude_author_profile_page, 'Affiliation_finder')
                     col1, col2, col3 = st.columns(3)
                     with col1:
                         st.metric(
